@@ -224,8 +224,10 @@ def alert_star_out(star, ppg, star_team, bet_team, star_home, g, board0, note):
     key = (nick(g["home"][1]), nick(g["away"][1]))
     t_news = datetime.now(MT)
     old = main_line(betmgm_spreads(board0[key])) if key in board0 else None
-    try: now = main_line(betmgm_spreads(betmgm_board().get(key, {})))
+    fx = {}
+    try: fx = betmgm_board().get(key, {}); now = main_line(betmgm_spreads(fx))
     except Exception as e: now = None; print(f"BetMGM lookup failed: {e}")
+    fid = fx.get("fixtureId") or (board0.get(key) or {}).get("fixtureId", "")
     side = 2 if star_home else 1           # we bet the OTHER team: away (index 2) if the star is home
     def fmt(s):
         if not s: return None
@@ -246,8 +248,12 @@ def alert_star_out(star, ppg, star_team, bet_team, star_home, g, board0, note):
     push(f"STAR OUT: {star} ({star_team})", f"{star} ({ppg} ppg) ruled OUT. Bet {bet_team} spread at BetMGM. {verdict} Tip {tip}. {note}"[:900],
          url=link or "https://sports.mo.betmgm.com/en/sports/basketball-7/betting/usa-9/nba-6004",
          url_label="Open BetMGM slip" if link else "Open BetMGM NBA", priority="urgent", tags="rotating_light")
+    kind = "UNCLEAR" if unclear else "SKIP" if moved else "BET" if now else "NO_LINE"
     log({"alert_mt": t_news.strftime("%Y-%m-%d %H:%M:%S"), "star": star, "ppg": ppg, "star_team": star_team, "bet_team": bet_team,
-         "betmgm_morning": fmt(old), "betmgm_at_alert": fmt(now), "moved": bool(moved), "tip_utc": g["start"], "espn_note": note})
+         "betmgm_morning": fmt(old), "betmgm_at_alert": fmt(now), "moved": bool(moved), "tip_utc": g["start"], "espn_note": note,
+         "verdict": kind, "fixture_id": fid, "home": g["home"][1], "away": g["away"][1], "bet_side": "away" if side == 2 else "home",
+         "bet_line": (-now[0] if side == 2 else now[0]) if now else "", "bet_price": now[side] if now else "",
+         "morning_line": (-old[0] if side == 2 else old[0]) if old else "", "morning_price": old[side] if old else ""})
 
 # ---------------------------------------------------------------- test
 def test():
