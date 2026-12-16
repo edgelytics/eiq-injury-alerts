@@ -158,7 +158,8 @@ def injury_statuses():
             a = i["athlete"]; tid = a.get("team", {}).get("id") or t.get("id")
             aid = re.search(r"/id/(\d+)", json.dumps(a.get("links", [])))
             aid = aid.group(1) if aid else str(i.get("id"))
-            out[aid] = (i["status"], str(tid), a["displayName"], i.get("shortComment", ""))
+            why = (i.get("details") or {}).get("type") or "?"   # e.g. Knee, Illness, Rest, Personal (rest OUTs alert too, Dec 16)
+            out[aid] = (i["status"], str(tid), a["displayName"], f"[{why}] " + i.get("shortComment", ""))
     return out
 
 # ---------------------------------------------------------------- the watcher
