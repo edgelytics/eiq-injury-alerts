@@ -12,9 +12,10 @@ Setup (environment variables or a config.json next to this file):
 Commands:
   python3 eiqbot.py test            send a test alert with a real BetMGM slip link (no API requests used)
   python3 eiqbot.py watch           injury watcher: polls ESPN's free injury feed every 20 s and pushes an alert when a
-                                    top-2 scorer (18+ ppg over his team's last 10 games) on a team playing today flips to OUT.
-                                    OddsPapi use: 1 request at start (BetMGM lines = the "old number") + 1 per alert.
-Rule (results/injury_news/README.md): bet the OTHER team's spread at BetMGM within ~1 minute, $10-25, only if BetMGM
+                                    player averaging 20+ minutes (3+ of his team's last 5 games) on a team playing today flips to OUT.
+                                    Stake $25 if he is a STAR (top-2 scorer, 18+ ppg over the last 10), else $10 (rule widened Dec 16).
+                                    OddsPapi use: 1 request a day (BetMGM morning lines = the "old number") + 1 per STAR alert.
+Rule (results/injury_news/README.md, widened Dec 16): bet the OTHER team's spread at BetMGM within ~1 minute, only if BetMGM
 still shows the old number. Caveat: ESPN's feed is not the fastest news source, so many alerts may arrive after BetMGM moved.
 The watcher logs every alert with both BetMGM lines so we can measure that."""
 import json, os, sys, time, csv, re, urllib.request, urllib.parse
@@ -118,25 +119,36 @@ def todays_games():
                       "home": (home["team"]["id"], home["team"]["displayName"]), "away": (away["team"]["id"], away["team"]["displayName"])})
     return games
 
-def team_stars(team_id):
-    """Top-2 scorers over the team's last 10 finished games, kept only if 18+ ppg. {athlete id: (name, ppg)}"""
+def team_players(team_id):
+    """Players to watch (Dec 16 wider rule): played 3+ of the team's last 5 games averaging 20+ minutes in them.
+    STAR = top-2 scorer over the last 10 games with 18+ ppg. {athlete id: (name, ppg, is_star)}"""
     ev = get_json(f"{ESPN}/teams/{team_id}/schedule")["events"]
     done = [e["id"] for e in ev if e["competitions"][0]["status"]["type"]["completed"]][-10:]
-    pts = {}
+    games = []   # per game: {pid: (name, min, pts)}
     for gid in done:
+        g = {}
         try: s = get_json(f"{ESPN}/summary?event={gid}")
-        except Exception: continue
+        except Exception: games.append(g); continue
         for t in s.get("boxscore", {}).get("players", []):
             if t["team"]["id"] != str(team_id): continue
             for a in t["statistics"][0]["athletes"]:
                 st = a.get("stats") or []
                 try: mn, p = int(st[0]), int(st[1])
                 except Exception: continue
-                if mn > 0: pts.setdefault(a["athlete"]["id"], [a["athlete"]["displayName"], []])[1].append(p)
-        time.sleep(0.3)
-    avg = {pid: (nm, sum(v) / len(v)) for pid, (nm, v) in pts.items()}
-    top2 = sorted(avg, key=lambda p: -avg[p][1])[:2]
-    return {pid: (avg[pid][0], round(avg[pid][1], 1)) for pid in top2 if avg[pid][1] >= 18}
+                if mn > 0: g[a["athlete"]["id"]] = (a["athlete"]["displayName"], mn, p)
+        games.append(g); time.sleep(0.3)
+    ppg = {}
+    for g in games:
+        for pid, (nm, mn, p) in g.items(): ppg.setdefault(pid, [nm, []])[1].append(p)
+    ppg = {pid: (nm, sum(v) / len(v)) for pid, (nm, v) in ppg.items()}
+    top2 = sorted(ppg, key=lambda p: -ppg[p][1])[:2]
+    out = {}
+    for pid, (nm, avg) in ppg.items():
+        last5 = [g[pid][1] for g in games[-5:] if pid in g]
+        star = pid in top2 and avg >= 18
+        if star or (len(last5) >= 3 and sum(last5) / len(last5) >= 20):
+            out[pid] = (nm, round(avg, 1), star)
+    return out
 
 def injury_statuses():
     """{athlete id: (status, team id, name, short comment)} from ESPN's league-wide injury feed."""
@@ -160,19 +172,19 @@ def setup_day(day):
     """Today's games, each team's stars, and BetMGM's opening lines (1 OddsPapi request), cached per day."""
     games = [g for g in todays_games() if g["state"] == "pre"]
     stars = {}
-    print(f"{len(games)} games left today. Finding each team's stars (takes a minute)...")
+    print(f"{len(games)} games left today. Finding each team's 20+ minute players (takes a minute)...")
     for g in games:
         for side in ("home", "away"):
             tid, name = g[side]
-            for pid, (nm, ppg) in team_stars(tid).items(): stars[pid] = (nm, ppg, tid, name)
+            for pid, (nm, ppg, star) in team_players(tid).items(): stars[pid] = (nm, ppg, tid, name, star)
     try:
         if not games: raise RuntimeError("no games left today, skipped")
         board0 = betmgm_board(); print(f"BetMGM opening snapshot for {len(board0)} games (1 OddsPapi request).")
         board0 = {"|".join(k): v for k, v in board0.items()}
     except Exception as e:
         board0 = {}; print(f"Could not read BetMGM lines ({e}); alerts will fire without the old-number check.")
-    print("Stars watched: " + ", ".join(f"{v[0]} ({v[1]} ppg)" for v in stars.values()))
-    return {"day": day, "games": games, "stars": stars, "board0": board0}
+    print(f"Watching {len(stars)} players; stars: " + ", ".join(f"{v[0]} ({v[1]} ppg)" for v in stars.values() if v[4]))
+    return {"day": day, "games": games, "players": stars, "board0": board0}
 
 def watch(poll=20, max_hours=None, state_dir=None, start_hour=9):
     """Runs until max_hours (or forever). Active from start_hour MT until the last tip; sleeps otherwise.
@@ -193,9 +205,10 @@ def watch(poll=20, max_hours=None, state_dir=None, start_hour=9):
             time.sleep(300); continue
         if not day_state or day_state["day"] != day:
             cached = load(f"day_{day}.json")
+            if cached and "players" not in cached: cached = None   # file from the old star-only version
             day_state = cached or setup_day(day); save(f"day_{day}.json", day_state)
             if not cached:
-                push("EIQ injury watcher running", f"Watching {len(day_state['stars'])} stars in {len(day_state['games'])} games.", priority="min", tags="eyes")
+                push("EIQ injury watcher running", f"Watching {len(day_state['players'])} players ({sum(1 for v in day_state['players'].values() if v[4])} stars) in {len(day_state['games'])} games.", priority="min", tags="eyes")
                 announced = True
         games = day_state["games"]
         last_tip = max((datetime.fromisoformat(g["start"].replace("Z", "+00:00")) for g in games), default=None)
@@ -206,7 +219,7 @@ def watch(poll=20, max_hours=None, state_dir=None, start_hour=9):
         if seen is None: seen = now   # first look: already-known OUT stars are priced in, ignore them
         game_of = {}
         for g in games: game_of[g["home"][0]] = g; game_of[g["away"][0]] = g
-        stars = day_state["stars"]
+        stars = day_state["players"]
         board0 = {tuple(k.split("|")): v for k, v in day_state["board0"].items()}
         for pid, (status, tid, nm, note) in now.items():
             old = seen.get(pid, ["(not listed)"])[0]
@@ -215,45 +228,55 @@ def watch(poll=20, max_hours=None, state_dir=None, start_hour=9):
             if not g or datetime.fromisoformat(g["start"].replace("Z", "+00:00")) <= datetime.now(timezone.utc): continue
             star_home = g["home"][0] == stars[pid][2]
             bet_team = g["away"][1] if star_home else g["home"][1]
-            alert_star_out(nm, stars[pid][1], stars[pid][3], bet_team, star_home, g, board0, note)
+            alert_star_out(nm, stars[pid][1], stars[pid][3], bet_team, star_home, g, board0, note, is_star=stars[pid][4])
         seen = {k: list(v) for k, v in now.items()}; save("seen.json", seen)
         time.sleep(poll)
     print("Time limit reached; stopping so the next run can take over.")
 
-def alert_star_out(star, ppg, star_team, bet_team, star_home, g, board0, note):
+def alert_star_out(star, ppg, star_team, bet_team, star_home, g, board0, note, is_star=True):
+    """Push one alert. Stars ($25) get a fresh BetMGM lookup (1 OddsPapi request) to say BET or SKIP.
+    Other 20+ minute players ($10) use the morning line only (0 requests): the slip link is that morning line, so if the
+    price on the slip is worse than the morning price, BetMGM has already moved and you skip."""
     key = (nick(g["home"][1]), nick(g["away"][1]))
     t_news = datetime.now(MT)
     old = main_line(betmgm_spreads(board0[key])) if key in board0 else None
-    fx = {}
-    try: fx = betmgm_board().get(key, {}); now = main_line(betmgm_spreads(fx))
-    except Exception as e: now = None; print(f"BetMGM lookup failed: {e}")
+    fx, now = {}, None
+    if is_star:
+        try: fx = betmgm_board().get(key, {}); now = main_line(betmgm_spreads(fx))
+        except Exception as e: print(f"BetMGM lookup failed: {e}")
     fid = fx.get("fixtureId") or (board0.get(key) or {}).get("fixtureId", "")
-    side = 2 if star_home else 1           # we bet the OTHER team: away (index 2) if the star is home
+    side = 2 if star_home else 1           # we bet the OTHER team: away (index 2) if the player is home
     def fmt(s):
         if not s: return None
         line = -s[0] if side == 2 else s[0]
         return f"{bet_team.split()[-1]} {line:+g} {american(s[side])}"
-    link = betmgm_link(now[side + 2]) if now else None
+    stake = 25 if is_star else 10
+    use = now or old
+    link = betmgm_link(use[side + 2]) if use else None
     tip = datetime.fromisoformat(g["start"].replace("Z", "+00:00")).astimezone(MT).strftime("%-I:%M %p MT")
-    moved = old and now and old[0] != now[0]
+    moved = bool(old and now and old[0] != now[0])
     unclear = re.search(r"questionable|probable|doubtful|game-time|uncertain", note, re.I)
     if unclear:
-        verdict = f"UNCLEAR: ESPN says OUT but its note says otherwise. Check news before betting. BetMGM now {fmt(now)}."
+        verdict = f"UNCLEAR: ESPN says OUT but its note says otherwise. Check news before betting. BetMGM {fmt(use)}."
     elif moved:
         verdict = f"SKIP: BetMGM already moved ({fmt(old)} this morning, now {fmt(now)})."
     elif now:
-        verdict = f"BET $10-25 now if the slip still shows {fmt(now)}" + (" (same as this morning)." if old else ".")
+        verdict = f"BET ${stake} now if the slip still shows {fmt(now)}" + (" (same as this morning)." if old else ".")
+    elif old:
+        verdict = f"BET ${stake} now if the slip shows {fmt(old)} (this morning's price) or better. Worse price = BetMGM moved, skip."
     else:
         verdict = "Could not read BetMGM's line. Check the app: bet only if the line has not moved."
-    push(f"STAR OUT: {star} ({star_team})", f"{star} ({ppg} ppg) ruled OUT. Bet {bet_team} spread at BetMGM. {verdict} Tip {tip}. {note}"[:900],
+    who = "STAR OUT" if is_star else "OUT"
+    push(f"{who}: {star} ({star_team})", f"{star} ({ppg} ppg) ruled OUT. Bet {bet_team} spread at BetMGM. {verdict} Tip {tip}. {note}"[:900],
          url=link or "https://sports.mo.betmgm.com/en/sports/basketball-7/betting/usa-9/nba-6004",
-         url_label="Open BetMGM slip" if link else "Open BetMGM NBA", priority="urgent", tags="rotating_light")
-    kind = "UNCLEAR" if unclear else "SKIP" if moved else "BET" if now else "NO_LINE"
+         url_label="Open BetMGM slip" if link else "Open BetMGM NBA", priority="urgent" if is_star else "high", tags="rotating_light")
+    kind = "UNCLEAR" if unclear else "SKIP" if moved else "BET" if use else "NO_LINE"
     log({"alert_mt": t_news.strftime("%Y-%m-%d %H:%M:%S"), "star": star, "ppg": ppg, "star_team": star_team, "bet_team": bet_team,
-         "betmgm_morning": fmt(old), "betmgm_at_alert": fmt(now), "moved": bool(moved), "tip_utc": g["start"], "espn_note": note,
+         "betmgm_morning": fmt(old), "betmgm_at_alert": fmt(now), "moved": moved, "tip_utc": g["start"], "espn_note": note,
          "verdict": kind, "fixture_id": fid, "home": g["home"][1], "away": g["away"][1], "bet_side": "away" if side == 2 else "home",
-         "bet_line": (-now[0] if side == 2 else now[0]) if now else "", "bet_price": now[side] if now else "",
-         "morning_line": (-old[0] if side == 2 else old[0]) if old else "", "morning_price": old[side] if old else ""})
+         "bet_line": (-use[0] if side == 2 else use[0]) if use else "", "bet_price": use[side] if use else "",
+         "morning_line": (-old[0] if side == 2 else old[0]) if old else "", "morning_price": old[side] if old else "",
+         "tier": "STAR" if is_star else "20+ MIN", "stake": stake})
 
 # ---------------------------------------------------------------- test
 def test():
