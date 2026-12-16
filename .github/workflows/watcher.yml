@@ -1,0 +1,45 @@
+name: injury-watcher
+# Keeps the NBA injury watcher running nonstop. Each run lasts ~5.7 h (GitHub's limit is 6 h).
+# A new run is queued every 20 min; GitHub keeps one waiting, so it starts the moment the current one ends.
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+concurrency:
+  group: injury-watcher
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore saved state (today's stars, morning BetMGM lines, last injury list)
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+      - name: Watch ESPN injuries
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          ODDSPAPI_API_KEY: ${{ secrets.ODDSPAPI_API_KEY }}
+          BETMGM_STATE: mo
+          PYTHONUNBUFFERED: "1"
+        run: python3 eiqbot.py watch --max-hours 5.6 --state-dir state
+      - name: Save state for the next run
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: state-${{ github.run_id }}
+      - name: Save the alert log to the repo (also keeps GitHub from pausing the schedule)
+        if: always()
+        run: |
+          [ -f state/injury_alerts_log.csv ] || exit 0
+          cp state/injury_alerts_log.csv injury_alerts_log.csv
+          git config user.name "eiq-bot"; git config user.email "eiq-bot@users.noreply.github.com"
+          git add injury_alerts_log.csv
+          git diff --cached --quiet || (git commit -m "Update injury alert log" && git push)

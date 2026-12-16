@@ -1,0 +1,11 @@
+name: send-test-alert
+on: workflow_dispatch
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          BETMGM_STATE: mo
+        run: python3 eiqbot.py test
