@@ -19,6 +19,17 @@ def norm(name):
     name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
     return " ".join(p for p in re.sub(r"[^a-z ]", "", name.replace("-", " ")).split() if p not in SUFFIX)
 
+DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+def other_day(text):
+    """True if the text is about a different day's game ('ruled out for Sunday' read on a Saturday)."""
+    t, today = text.lower(), DAYS[datetime.now(ET).weekday()]
+    named = [d for d in DAYS if re.search(r"\b" + d + r"\b", t)]
+    return bool(named) and today not in named
+
+def nick(team):
+    """'LA Clippers' / 'Los Angeles Clippers' -> 'clippers'"""
+    return (team or "").lower().split()[-1] if team else ""
+
 def get(url, timeout=15):
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=timeout) as r: return r.read()
@@ -44,15 +55,17 @@ def parse_pdf(pdf_bytes):
     """{normalized name: (status, 'Last, First', team)} from one report PDF."""
     import pypdfium2
     from teams import TEAMS
-    out, team = {}, None
+    out, team, gdate = {}, None, None
     doc = pypdfium2.PdfDocument(pdf_bytes)
     for i in range(len(doc)):
         for line in doc[i].get_textpage().get_text_range().splitlines():
+            d = re.match(r"\s*(\d{2}/\d{2}/\d{4})\b", line)
+            if d: gdate = d.group(1)   # the report lists today's AND tomorrow's games (Dec 20 fix)
             for t in TEAMS:
                 if t in line: team = t; line = line.split(t, 1)[1]
             line = re.sub(r"^.*@[A-Z]{3}", "", line)   # drop date / time / matchup
             for nm, st in ROW.findall(line.strip()):
-                out[norm(nm)] = (st, nm, team)
+                out.setdefault(norm(nm), (st, nm, team, gdate))   # first listing = earliest game
     return out
 
 class NbaPdf:
@@ -70,8 +83,9 @@ class NbaPdf:
                 raise
             self.done.add(s)
             label = s.strftime("%-I:%M %p ET")
-            for n, (st, nm, team) in parse_pdf(b).items():
-                items.append({"name": n, "status": st, "source": f"NBA PDF {label}", "text": f"{nm} {st} ({team})", "posted": s.isoformat()})
+            for n, (st, nm, team, gdate) in parse_pdf(b).items():
+                items.append({"name": n, "status": st, "source": f"NBA PDF {label}", "text": f"{nm} {st} ({team}, game {gdate})",
+                              "posted": s.isoformat(), "team": team, "game_date": gdate})
             break
         return items
 

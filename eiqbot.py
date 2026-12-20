@@ -144,8 +144,11 @@ def team_players(team_id):
         for pid, (nm, mn, p) in g.items(): ppg.setdefault(pid, [nm, []])[1].append(p)
     ppg = {pid: (nm, sum(v) / len(v)) for pid, (nm, v) in ppg.items()}
     top2 = sorted(ppg, key=lambda p: -ppg[p][1])[:2]
+    try: roster = {a["id"] for a in get_json(f"{ESPN}/teams/{team_id}/roster")["athletes"]}   # drop traded players (Dec 20 fix)
+    except Exception: roster = None
     out = {}
     for pid, (nm, avg) in ppg.items():
+        if roster is not None and pid not in roster: continue
         last5 = [g[pid][1] for g in games[-5:] if pid in g]
         star = pid in top2 and avg >= 18
         if star or (len(last5) >= 3 and sum(last5) / len(last5) >= 20):
@@ -263,7 +266,7 @@ def watch(poll=5, max_hours=None, state_dir=None, start_hour=9):
                 if errors[label] in (1, 20, 200): print(f"{label} error x{errors[label]}: {e}")
         if time.time() - last_espn >= 10:   # ESPN's lists change slowly; every 10 s is plenty
             last_espn = time.time()
-            run("ESPN injuries", lambda: [{"name": news.norm(nm), "status": st, "source": "ESPN injuries", "text": note, "posted": ""}
+            run("ESPN injuries", lambda: [{"name": news.norm(nm), "status": st, "source": "ESPN injuries", "text": note, "posted": "", "team_id": tid}
                                           for st, tid, nm, note in injury_statuses().values()])
             run("ESPN news", lambda: espn_news.poll(by_last))
         run("NBA PDF", pdf.poll)
@@ -278,6 +281,11 @@ def watch(poll=5, max_hours=None, state_dir=None, start_hour=9):
                     if datetime.fromisoformat(it["posted"].replace("Z", "+00:00")) < datetime.fromisoformat(since): continue
                 except ValueError: pass
             pid = by_name[n]; seen_now = datetime.now(MT).strftime("%Y-%m-%d %H:%M:%S")
+            # Dec 20 fixes: the news must be about this player's team and today's game
+            if it.get("team_id") and str(it["team_id"]) != str(players[pid][2]): continue
+            if it.get("team") and news.nick(it["team"]) != news.nick(players[pid][3]): continue
+            if it.get("game_date") and it["game_date"] != datetime.now(news.ET).strftime("%m/%d/%Y"): continue
+            if news.other_day(it["text"]): continue
             srcs = alerted.setdefault(n, {})
             src_key = "NBA PDF" if it["source"].startswith("NBA PDF") else it["source"]
             if src_key in srcs: continue

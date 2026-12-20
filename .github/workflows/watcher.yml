@@ -47,4 +47,4 @@ jobs:
           [ -f state/news_sources_log.csv ] && cp state/news_sources_log.csv news_sources_log.csv
           git config user.name "eiq-bot"; git config user.email "eiq-bot@users.noreply.github.com"
           for f in injury_alerts_log.csv news_sources_log.csv; do [ -f $f ] && git add $f; done; true
-          git diff --cached --quiet || (git commit -m "Update injury alert log" && git push)
+          git diff --cached --quiet || (git commit -m "Update injury alert log" && git pull --rebase -X theirs origin main && git push)
